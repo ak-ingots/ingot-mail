@@ -15,11 +15,12 @@ import unittest
 import urllib.request
 from unittest import mock
 
+from ingots.puer import Slot
+
 from ingot_mail import MailProject
 from ingot_mail.contrib.aiosmtplib import AiosmtplibMailer
 from ingot_mail.mail import Mail, MailDeliveryError, MailUnit
 from ingot_mail.testing.contracts import MailerContract
-from ingots.puer import Slot
 
 IS_MAILPIT = bool(os.environ.get("INGOT_MAIL_TEST_MAILPIT"))
 

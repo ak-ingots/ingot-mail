@@ -5,14 +5,15 @@ import typing as t
 import unittest
 from unittest import mock
 
+from ingots.defaults import Project
+from ingots.defaults.cli import CommandRunner
+
 import ingot_mail
 from ingot_mail.__main__ import main
 from ingot_mail.logging import MailLoggingUnit
 from ingot_mail.mail import MailUnit
 from ingot_mail.settings import MailSettingsUnit
 from ingot_mail.settings.configs import MailConfigs
-from ingots.defaults import Project
-from ingots.defaults.cli import CommandRunner
 
 
 class ProjectTestCase(unittest.TestCase):
