@@ -22,7 +22,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "ingots>=0.38.0,<0.39",
+    "ingots>=0.39.0,<0.40",
 ]
 
 [project.urls]
