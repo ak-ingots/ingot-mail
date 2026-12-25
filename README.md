@@ -149,6 +149,24 @@ class AppMailerTestCase(MailerContract, unittest.IsolatedAsyncioTestCase):
         ...
 ```
 
+### Bootstraps
+
+The addon ships a bootstrap of [ak-py-bootstrap](https://ak-py-bootstrap.readthedocs.io/en/stable/).
+The tool needs the addon next to it, or `uv run bootstrap` in a package with
+`ak-py-bootstrap` among its dev dependencies:
+
+```sh
+uvx --from ak-py-bootstrap --with ingot-mail bootstrap describe ingot-mail/project
+uvx --from ak-py-bootstrap --with ingot-mail bootstrap build ingot-mail/project \
+    --name demo-shop --parent shop
+```
+
+`ingot-mail/project` writes the project of an application that sends mail,
+over `ingots/project` (which it includes, with its `--name` and `--parent`):
+the settings, logging and mail units over those of the addon, the mailer in
+memory to replace with a backend, an entry point and a test. With no name it
+is a flat application; with one, a package.
+
 ### Configs
 
 Set as environment variables with the prefix of the project

@@ -24,6 +24,12 @@ A library (ADR 0003), Python >= 3.14, part of the
 - `contrib/<backend>/`: `memory/`; `aiosmtplib/`, a connection a mail, its
   errors wrapped in `MailDeliveryError`, transient by the reply.
 - `testing/contracts/`: `MailerContract`, run on every backend (ADR 0005).
+- `py_bootstrap/`: the domain `ingot-mail` of ak-py-bootstrap (entry point
+  `py_bootstrap`), one directory per bootstrap with its templates, built on
+  `ingots.py_bootstrap`: `project`, a project that sends mail, including
+  `ingots/project` and owning its files that differ (`project.py`,
+  `settings.py`, `logging.py`, `mail.py`). The domain test is
+  `tests/py_bootstrap/`.
 - `tests/test_readme.py` runs the README for consumers; `python -m
   ingot_mail` runs the addon on its own (prefix `INGOT`), the mailer in
   memory.
