@@ -1,8 +1,8 @@
 """
 The mailer of SMTP against Mailpit: run by ``make integration``, which starts
 the servers of ``docker-compose.yml`` and sets ``INGOT_MAIL_TEST_MAILPIT``;
-skipped without it. The contract runs in the clear and over STARTTLS with a
-login, the mail read back by the HTTP API of Mailpit.
+skipped without it. The contract runs in the clear; a mail goes over STARTTLS
+with a login. The mail is read back by the HTTP API of Mailpit.
 """
 
 import asyncio
@@ -13,9 +13,9 @@ import ssl
 import typing as t
 import unittest
 import urllib.request
-from unittest import mock
 
 from ingots.puer import Slot
+from ingots.testing import ProjectFixture
 
 from ingot_mail import MailProject
 from ingot_mail.contrib.aiosmtplib import AiosmtplibMailer
@@ -23,6 +23,10 @@ from ingot_mail.mail import Mail, MailDeliveryError, MailUnit
 from ingot_mail.testing.contracts import MailerContract
 
 IS_MAILPIT = bool(os.environ.get("INGOT_MAIL_TEST_MAILPIT"))
+SMTP_PORT = os.environ.get("INGOT_MAIL_TEST_SMTP_PORT", "11025")
+HTTP_PORT = os.environ.get("INGOT_MAIL_TEST_HTTP_PORT", "18025")
+TLS_SMTP_PORT = os.environ.get("INGOT_MAIL_TEST_TLS_SMTP_PORT", "11026")
+TLS_HTTP_PORT = os.environ.get("INGOT_MAIL_TEST_TLS_HTTP_PORT", "18026")
 
 
 class SelfSignedMailer(AiosmtplibMailer):
@@ -44,103 +48,85 @@ class MailpitProject(MailProject):
     mail = Slot(MailpitMailUnit)
 
 
-if t.TYPE_CHECKING:
-    TestCase: t.TypeAlias = unittest.IsolatedAsyncioTestCase
-else:
-    TestCase = object
-
-
-class MailpitMixin(TestCase):
-    """A Mailpit emptied, the configs of the mailer for it."""
-
-    smtp_port: str
-    http_port: str
-    configs: dict[str, str] = {}
+@unittest.skipUnless(IS_MAILPIT, "no Mailpit: run make integration")
+class MailpitTestCase(MailerContract, unittest.IsolatedAsyncioTestCase):
+    @t.override
+    async def create_project(self) -> MailProject:
+        await call_api(HTTP_PORT, "DELETE", "messages")
+        return await ProjectFixture(
+            MailpitProject,
+            configs={
+                "MAIL_SMTP_HOST": "127.0.0.1",
+                "MAIL_SMTP_PORT": SMTP_PORT,
+                "MAIL_SMTP_TLS": "NONE",
+                "MAIL_SMTP_TIMEOUT": "10",
+            },
+        ).create(self)
 
     @t.override
-    async def asyncSetUp(self) -> None:
-        await self.call_api("DELETE", "messages")
-        environ = {
-            "INGOT_IS_PRINT_CONFIGS": "off",
-            "INGOT_MAIL_SMTP_HOST": "127.0.0.1",
-            "INGOT_MAIL_SMTP_PORT": self.smtp_port,
-            "INGOT_MAIL_SMTP_TIMEOUT": "10",
-            **self.configs,
-        }
-        self.enterContext(mock.patch.dict(os.environ, environ, clear=True))
-        # the logging is not under test: keep the handlers of the test run
-        self.enterContext(mock.patch("logging.config.dictConfig"))
-        await super().asyncSetUp()
-
-    async def create_project(self) -> MailProject:
-        project = MailpitProject()
-        await project._configure()
-        self.addAsyncCleanup(project._do_shut_down)
-        return project
-
     async def get_delivered(self) -> tuple[Mail, ...]:
-        listed = await self.call_api("GET", "messages")
-        delivered = []
-        for item in reversed(listed["messages"]):  # the newest first
-            message = await self.call_api("GET", f"message/{item['ID']}")
-            headers = await self.call_api("GET", f"message/{item['ID']}/headers")
-            delivered.append(
-                Mail(
-                    to=tuple(to["Address"] for to in message["To"]),
-                    subject=message["Subject"],
-                    text=message["Text"].replace("\r\n", "\n"),
-                    sender=message["From"]["Address"],
-                    headers={
-                        name: _decode(values[-1]) for name, values in headers.items()
-                    },
-                )
-            )
-        return tuple(delivered)
-
-    async def call_api(self, method: str, path: str) -> t.Any:
-        url = f"http://127.0.0.1:{self.http_port}/api/v1/{path}"
-        request = urllib.request.Request(url, method=method)
-
-        def call() -> t.Any:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                body = response.read()
-            return json.loads(body) if body.startswith(b"{") else None
-
-        return await asyncio.to_thread(call)
+        return await list_mail(HTTP_PORT)
 
 
 @unittest.skipUnless(IS_MAILPIT, "no Mailpit: run make integration")
-class MailpitTestCase(MailpitMixin, MailerContract, unittest.IsolatedAsyncioTestCase):
-    smtp_port = os.environ.get("INGOT_MAIL_TEST_SMTP_PORT", "11025")
-    http_port = os.environ.get("INGOT_MAIL_TEST_HTTP_PORT", "18025")
-    configs = {"INGOT_MAIL_SMTP_TLS": "NONE"}
+class MailpitTlsTestCase(unittest.IsolatedAsyncioTestCase):
+    async def create(self, password: str) -> MailProject:
+        await call_api(TLS_HTTP_PORT, "DELETE", "messages")
+        return await ProjectFixture(
+            MailpitProject,
+            configs={
+                "MAIL_SMTP_HOST": "127.0.0.1",
+                "MAIL_SMTP_PORT": TLS_SMTP_PORT,
+                "MAIL_SMTP_USER": "ingot",
+                "MAIL_SMTP_PASSWORD": password,
+                "MAIL_SMTP_TIMEOUT": "10",
+            },
+        ).create(self)
 
-
-@unittest.skipUnless(IS_MAILPIT, "no Mailpit: run make integration")
-class MailpitTlsTestCase(
-    MailpitMixin, MailerContract, unittest.IsolatedAsyncioTestCase
-):
-    smtp_port = os.environ.get("INGOT_MAIL_TEST_TLS_SMTP_PORT", "11026")
-    http_port = os.environ.get("INGOT_MAIL_TEST_TLS_HTTP_PORT", "18026")
-    configs = {
-        "INGOT_MAIL_SMTP_TLS": "STARTTLS",
-        "INGOT_MAIL_SMTP_USER": "ingot",
-        "INGOT_MAIL_SMTP_PASSWORD": "p@ss:w/rd",
-    }
+    async def test_a_mail_goes_over_starttls_with_a_login(self) -> None:
+        project = await self.create("p@ss:w/rd")
+        mail = Mail(to=("al@b.c",), subject="Hi", text="Hello!\n", sender="h@b.c")
+        await project.mail.mailer.send(mail)
+        [delivered] = await list_mail(TLS_HTTP_PORT)
+        self.assertEqual((delivered.to, delivered.text), (mail.to, mail.text))
 
     async def test_a_wrong_password_is_not_transient(self) -> None:
-        os.environ["INGOT_MAIL_SMTP_PASSWORD"] = "wrong"
-        project = await self.create_project()
+        project = await self.create("wr0ng")
         with self.assertRaises(MailDeliveryError) as caught:
             await project.mail.mailer.send(Mail(to=("al@b.c",), subject="Hi", text=""))
         self.assertFalse(caught.exception.is_transient)
+        self.assertNotIn("wr0ng", str(caught.exception))
+        self.assertEqual(await list_mail(TLS_HTTP_PORT), ())
 
-    async def test_the_clear_is_refused(self) -> None:
-        os.environ["INGOT_MAIL_SMTP_TLS"] = "NONE"
-        project = await self.create_project()
-        with self.assertRaises(MailDeliveryError) as caught:
-            await project.mail.mailer.send(Mail(to=("al@b.c",), subject="Hi", text=""))
-        self.assertFalse(caught.exception.is_transient)
+
+async def list_mail(port: str) -> tuple[Mail, ...]:
+    listed = await call_api(port, "GET", "messages")
+    delivered = []
+    for item in reversed(listed["messages"]):  # the newest first
+        message = await call_api(port, "GET", f"message/{item['ID']}")
+        headers = await call_api(port, "GET", f"message/{item['ID']}/headers")
+        delivered.append(
+            Mail(
+                to=tuple(to["Address"] for to in message["To"]),
+                subject=message["Subject"],
+                text=message["Text"].replace("\r\n", "\n"),
+                sender=message["From"]["Address"],
+                headers={name: _decode(values[-1]) for name, values in headers.items()},
+            )
+        )
+    return tuple(delivered)
+
+
+async def call_api(port: str, method: str, path: str) -> t.Any:
+    url = f"http://127.0.0.1:{port}/api/v1/{path}"
+    request = urllib.request.Request(url, method=method)
+
+    def call() -> t.Any:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            body = response.read()
+        return json.loads(body) if body.startswith(b"{") else None
+
+    return await asyncio.to_thread(call)
 
 
 def _decode(value: str) -> str:

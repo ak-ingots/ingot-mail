@@ -128,11 +128,13 @@ await self.project.mail.mailer.send(mail)
 A mail is from its `sender`, or from `MAIL_FROM` when it tells none. Its
 `headers` are the application's own, `{"X-Request-ID": request_id}` for one;
 those the mailer sets, `From`, `To`, `Subject`, `Date`, `Message-ID`, the
-copies and the content, it may not. A
+copies and the content, `Content-*`, it may not. An address is a single one,
+with a name or not, `Al <al@b.c>`; several are several of `to`. A
 header unfit to send, an empty one, or one with a line break, which would
 inject another header, is refused before the backend by `MailHeaderError`;
 a mail the server did not take is `MailDeliveryError`, `is_transient` when
-sending it again later may succeed. The retry is the caller's.
+sending it again later may succeed: not for a certificate not trusted, for
+one. The retry is the caller's.
 
 ### Test a backend
 

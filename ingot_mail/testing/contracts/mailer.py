@@ -72,9 +72,12 @@ class MailerContract(BaseMailContract):
             ("to", dataclasses.replace(CODE, to=())),
             ("to", dataclasses.replace(CODE, to=("",))),
             ("to", dataclasses.replace(CODE, to=("al@b.c\nBcc: all@b.c",))),
+            ("to", dataclasses.replace(CODE, to=("al@b.c, eve@b.c",))),
+            ("to", dataclasses.replace(CODE, to=("bo@b.c", "al@b.c> SIZE=1"))),
             ("subject", dataclasses.replace(CODE, subject=injected)),
             ("sender", dataclasses.replace(CODE, sender="")),
             ("sender", dataclasses.replace(CODE, sender="a@b.c\nBcc: all@b.c")),
+            ("sender", dataclasses.replace(CODE, sender="a b@b.c")),
         ):
             with self.subTest(mail=mail), self.assertRaises(MailHeaderError) as caught:
                 await self.project.mail.mailer.send(mail)
@@ -94,6 +97,7 @@ class MailerContract(BaseMailContract):
         for reserved in (
             "Bcc",
             "Cc",
+            "Content-Language",
             "Content-Transfer-Encoding",
             "Content-Type",
             "Date",
