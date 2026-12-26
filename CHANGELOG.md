@@ -2,6 +2,18 @@
 
 <!-- towncrier release notes start -->
 
+## [0.10.0] - 2026-12-26
+### Changed
+- Moved on to ingots 0.42.
+
+### Fixed
+- A text that is not a single address, `"al@b.c, eve@b.c"`, and a header of the
+  content, `Content-Language` for one, are refused by `MailHeaderError`, by any
+  mailer: the first raised a bare `ValueError` in `AiosmtplibMailer`, the second was
+  dropped in silence. `MailerContract` tells both.
+- `AiosmtplibMailer`: a cancellation does not wait for the server, and a
+  certificate not trusted is a `MailDeliveryError` not transient.
+
 ## [0.9.0] - 2026-12-25
 ### Added
 - Added the bootstrap `ingot-mail/project`, a project that sends mail: its settings, logging and mail units, the project, an entry point and a test, flat or as a package.
