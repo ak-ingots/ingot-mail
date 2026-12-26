@@ -38,8 +38,9 @@ class MailHeaderError(MailError, ValueError):
 class MailDeliveryError(MailError):
     """
     A mail the server did not take. Transient when sending it again later
-    may succeed: no connection, a timeout, a reply of SMTP 4xx; the retry is
-    the caller's. A backend raises it from the error of its library.
+    may succeed: no connection, a timeout, a reply of SMTP 4xx; not when the
+    certificate of the server is not trusted. The retry is the caller's. A
+    backend raises it from the error of its library.
     """
 
     args: tuple[str, str, bool]

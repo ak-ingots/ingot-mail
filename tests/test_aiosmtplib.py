@@ -1,20 +1,25 @@
 """The mailer of SMTP on aiosmtplib, against the server of SMTP of the tests."""
 
-import os
+import asyncio
+import datetime
+import email.utils
+import ssl
 import typing as t
 import unittest
-from unittest import mock
 
 from ingots.puer import Slot
+from ingots.testing import ProjectFixture
 
 from ingot_mail import MailProject
 from ingot_mail.contrib.aiosmtplib import AiosmtplibMailer
 from ingot_mail.mail import Mail, MailDeliveryError, MailUnit
+from ingot_mail.settings.configs import MailSmtpTls
 from ingot_mail.testing.contracts import MailerContract
 
-from .smtp import SmtpServer
+from .smtp import CERTIFICATE, GONE, HOST, SILENT, SmtpServer
 
 MAIL: t.Final = Mail(to=("al@b.c", "bo@b.c"), subject="Hi", text="Hello!\n")
+SECRET = "p@ss:w/rd"
 
 
 class AiosmtplibMailUnit(MailUnit):
@@ -25,133 +30,236 @@ class AiosmtplibProject(MailProject):
     mail = Slot(AiosmtplibMailUnit)
 
 
-if t.TYPE_CHECKING:
-    TestCase: t.TypeAlias = unittest.IsolatedAsyncioTestCase
-else:
-    TestCase = object
-
-
-class SmtpMixin(TestCase):
-    """The server of the tests and the configs of the mailer for it."""
-
-    server: SmtpServer
-    configs: dict[str, str] = {}
+class TrustingMailer(AiosmtplibMailer):
+    """It trusts the certificate of the server of the tests."""
 
     @t.override
-    async def asyncSetUp(self) -> None:
-        self.server = getattr(self, "server", None) or SmtpServer()
-        smtp = await self.server.start()
-        self.addAsyncCleanup(smtp.wait_closed)
-        self.addCleanup(smtp.close)
-        environ = {
-            "INGOT_IS_PRINT_CONFIGS": "off",
-            "INGOT_MAIL_SMTP_HOST": "127.0.0.1",
-            "INGOT_MAIL_SMTP_PORT": str(self.server.port),
-            "INGOT_MAIL_SMTP_TLS": "NONE",
-            "INGOT_MAIL_SMTP_TIMEOUT": "1",
-            **self.configs,
-        }
-        self.enterContext(mock.patch.dict(os.environ, environ, clear=True))
-        # the logging is not under test: keep the handlers of the test run
-        self.enterContext(mock.patch("logging.config.dictConfig"))
-        await super().asyncSetUp()  # a contract creates its project now
+    def _get_tls_context(self) -> ssl.SSLContext | None:
+        return ssl.create_default_context(cafile=CERTIFICATE)
 
+
+class TrustingMailUnit(MailUnit):
+    mailer = Slot(TrustingMailer)
+
+
+class TrustingProject(MailProject):
+    mail = Slot(TrustingMailUnit)
+
+
+async def create_project(
+    case: unittest.IsolatedAsyncioTestCase,
+    server: SmtpServer,
+    cls: type[MailProject] = AiosmtplibProject,
+    **configs: str,
+) -> MailProject:
+    """A project sending by the server, started."""
+    await server.start(case)
+    configs = {
+        "HOST": HOST,
+        "PORT": str(server.port),
+        "TLS": server.tls.name,
+        "TIMEOUT": "5",
+        **configs,
+    }
+    return await ProjectFixture(
+        cls, configs={f"MAIL_SMTP_{name}": configs[name] for name in configs}
+    ).create(case)
+
+
+class AiosmtplibMailerTestCase(MailerContract, unittest.IsolatedAsyncioTestCase):
+    @t.override
     async def create_project(self) -> MailProject:
-        project = AiosmtplibProject()
-        await project._configure()
-        self.addAsyncCleanup(project._do_shut_down)
-        return project
+        self.server = SmtpServer()
+        return await create_project(self, self.server)
 
-
-class BaseSmtpTestCase(SmtpMixin, unittest.IsolatedAsyncioTestCase):
-    pass
-
-
-class AiosmtplibMailerTestCase(
-    SmtpMixin, MailerContract, unittest.IsolatedAsyncioTestCase
-):
     @t.override
     async def get_delivered(self) -> tuple[Mail, ...]:
-        return self.server.get_delivered()
+        return tuple(session.read_mail() for session in self.server.taken)
 
 
-class AiosmtplibFailuresTestCase(BaseSmtpTestCase):
-    async def send(self, **replies: str) -> MailDeliveryError:
-        self.server.replies.update(replies)
-        project = await self.create_project()
+class SessionTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_a_mail_is_sent_secured_and_logged_in_as_told(self) -> None:
+        for tls, heard in (
+            (MailSmtpTls.NONE, "EHLO AUTH MAIL RCPT RCPT DATA QUIT"),
+            (MailSmtpTls.STARTTLS, "EHLO STARTTLS EHLO AUTH MAIL RCPT RCPT DATA QUIT"),
+            (MailSmtpTls.TLS, "EHLO AUTH MAIL RCPT RCPT DATA QUIT"),
+        ):
+            with self.subTest(tls):
+                server = SmtpServer(tls)
+                project = await create_project(
+                    self, server, TrustingProject, USER="ingot", PASSWORD=SECRET
+                )
+                await project.mail.mailer.send(MAIL)
+                [session] = server.taken
+                self.assertEqual(" ".join(session.heard), heard)
+                self.assertEqual(session.login, f"\0ingot\0{SECRET}")
+
+    async def test_a_password_with_no_user_is_no_login(self) -> None:
+        server = SmtpServer()
+        project = await create_project(self, server, PASSWORD=SECRET)
+        await project.mail.mailer.send(MAIL)
+        self.assertNotIn("AUTH", server.taken[0].heard)
+
+    async def test_a_certificate_not_trusted_gets_no_login_nor_mail(self) -> None:
+        for tls in (MailSmtpTls.STARTTLS, MailSmtpTls.TLS):
+            with self.subTest(tls):
+                server = SmtpServer(tls)
+                project = await create_project(
+                    self, server, USER="ingot", PASSWORD=SECRET
+                )
+                with self.assertRaisesRegex(
+                    MailDeliveryError, "CERTIFICATE_VERIFY"
+                ) as caught:
+                    await project.mail.mailer.send(MAIL)
+                self.assertFalse(caught.exception.is_transient)
+                for session in server.sessions:
+                    self.assertEqual((session.login, session.data), ("", b""))
+
+    async def test_a_server_with_no_starttls_gets_no_login_nor_mail(self) -> None:
+        server = SmtpServer()
+        project = await create_project(
+            self, server, TLS="STARTTLS", USER="ingot", PASSWORD=SECRET
+        )
         with self.assertRaises(MailDeliveryError) as caught:
             await project.mail.mailer.send(MAIL)
-        self.assertEqual(self.server.messages, [])
+        self.assertFalse(caught.exception.is_transient)
+        [session] = server.sessions
+        self.assertEqual((session.login, session.data), ("", b""))
+
+    async def test_the_message_tells_its_addresses_its_date_and_its_id(self) -> None:
+        server = SmtpServer()
+        project = await create_project(self, server)
+        await project.mail.mailer.send(
+            Mail(to=MAIL.to, subject="Hi", text="", sender="help@shop.example")
+        )
+        message = server.taken[0].read_message()
+        self.assertEqual(message["From"], "help@shop.example")
+        self.assertEqual(message["To"], "al@b.c, bo@b.c")
+        sent_at = email.utils.parsedate_to_datetime(message["Date"])
+        age = datetime.datetime.now(datetime.UTC) - sent_at
+        self.assertLess(abs(age), datetime.timedelta(minutes=1))
+        self.assertRegex(message["Message-ID"], r"^<\S+@shop\.example>$")
+
+
+class FailuresTestCase(unittest.IsolatedAsyncioTestCase):
+    async def send(
+        self,
+        replies: dict[str, str],
+        tls: MailSmtpTls = MailSmtpTls.NONE,
+        timeout: str = "5",
+    ) -> MailDeliveryError:
+        server = SmtpServer(tls, replies)
+        project = await create_project(
+            self,
+            server,
+            TrustingProject,
+            USER="ingot",
+            PASSWORD=SECRET,
+            TIMEOUT=timeout,
+        )
+        with self.assertRaises(MailDeliveryError) as caught:
+            async with asyncio.timeout(3):
+                await project.mail.mailer.send(MAIL)
+        self.assertEqual(server.taken, [])
+        for hidden in (SECRET, *MAIL.to):
+            self.assertNotIn(hidden, str(caught.exception))
         return caught.exception
 
-    async def test_a_reply_4xx_is_transient(self) -> None:
-        error = await self.send(DATA="451 try later")
-        self.assertTrue(error.is_transient)
-        self.assertEqual(error.reason, "451 try later")
+    async def test_a_refusal_is_transient_by_its_code(self) -> None:
+        for step, reply, is_transient in (
+            ("CONNECT", "421 too busy", True),
+            ("CONNECT", "554 no service", False),
+            ("AUTH", "454 try later", True),
+            ("AUTH", "535 wrong password", False),
+            ("MAIL", "451 try later", True),
+            ("MAIL", "550 no such sender", False),
+            ("DATA", "451 try later", True),
+            ("BODY", "452 no space", True),
+            ("BODY", "554 a spam", False),
+        ):
+            with self.subTest(f"{step}: {reply}"):
+                error = await self.send({step: reply})
+                self.assertIs(error.is_transient, is_transient)
+                self.assertIn(reply, error.reason)
 
-    async def test_a_reply_5xx_is_not(self) -> None:
-        error = await self.send(MAIL="550 no such sender")
-        self.assertFalse(error.is_transient)
+    async def test_every_address_refused_is_transient_if_each_is(self) -> None:
+        for al, bo, is_transient in (
+            ("450 busy", "451 busy", True),
+            ("450 busy", "550 no such user", False),
+            ("550 no such user", "550 no such user", False),
+        ):
+            with self.subTest(al=al, bo=bo):
+                error = await self.send({"RCPT al@b.c": al, "RCPT bo@b.c": bo})
+                self.assertIs(error.is_transient, is_transient)
+                self.assertEqual(error.reason, "every address refused")
 
-    async def test_every_address_refused_for_now_is_transient(self) -> None:
-        error = await self.send(RCPT="450 mailbox busy")
-        self.assertTrue(error.is_transient)
-        self.assertEqual(error.reason, "every address refused")
+    async def test_a_server_silent_or_gone_at_any_step_is_transient(self) -> None:
+        steps = ("CONNECT", "EHLO", "AUTH", "MAIL", "RCPT", "DATA", "BODY")
+        for reply in (SILENT, GONE):
+            for step in steps:
+                with self.subTest(step, reply=reply):
+                    error = await self.send({step: reply}, timeout="0.05")
+                    self.assertTrue(error.is_transient)
+            for step in ("STARTTLS", "HANDSHAKE"):
+                with self.subTest(step, reply=reply):
+                    error = await self.send({step: reply}, MailSmtpTls.STARTTLS, "0.05")
+                    self.assertTrue(error.is_transient)
 
-    async def test_every_address_refused_one_for_good_is_not(self) -> None:
-        error = await self.send(**{"RCPT al@b.c": "450 busy", "RCPT bo@b.c": "550 no"})
-        self.assertFalse(error.is_transient)
-
-    async def test_a_server_refusing_at_the_greeting_for_now_is_transient(
-        self,
-    ) -> None:
-        error = await self.send(CONNECT="421 too busy")
-        self.assertTrue(error.is_transient)
-
-    async def test_no_starttls_where_required_is_not_transient(self) -> None:
-        os.environ["INGOT_MAIL_SMTP_TLS"] = "STARTTLS"
-        error = await self.send()
-        self.assertFalse(error.is_transient)
+    async def test_a_mail_taken_is_sent_whatever_the_end_of_the_session(self) -> None:
+        # an error here would have the mail sent twice
+        for reply in (SILENT, GONE, "421 too busy"):
+            with self.subTest(reply):
+                server = SmtpServer(replies={"QUIT": reply})
+                project = await create_project(self, server, TIMEOUT="0.5")
+                async with asyncio.timeout(3):
+                    await project.mail.mailer.send(MAIL)
+                self.assertEqual(len(server.taken), 1)
 
     async def test_no_server_is_transient(self) -> None:
-        os.environ["INGOT_MAIL_SMTP_PORT"] = "1"
-        error = await self.send()
-        self.assertTrue(error.is_transient)
+        # nothing at the port, nothing of the tests at the host
+        for configs in ({"PORT": "1"}, {"HOST": "::1"}):
+            with self.subTest(configs):
+                project = await create_project(
+                    self, SmtpServer(), AiosmtplibProject, **configs
+                )
+                with self.assertRaises(MailDeliveryError) as caught:
+                    await project.mail.mailer.send(MAIL)
+                self.assertTrue(caught.exception.is_transient)
 
-    async def test_a_silent_server_is_transient(self) -> None:
-        self.server.is_silent = True
-        error = await self.send()
-        self.assertTrue(error.is_transient)
+    async def test_a_cancellation_leaves_as_it_is_and_the_server_is_left(self) -> None:
+        server = SmtpServer(replies={"BODY": SILENT})
+        project = await create_project(self, server, TIMEOUT="3")
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.3):
+                await project.mail.mailer.send(MAIL)
+        self.assertLess(loop.time() - started_at, 1.5)  # no wait for the server
+        [session] = server.sessions
+        await asyncio.wait_for(session.ended.wait(), 5)
 
 
-class AiosmtplibMailerLogTestCase(BaseSmtpTestCase):
+class LogTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_a_mail_sent_is_logged_by_its_id_alone(self) -> None:
-        project = await self.create_project()
-        with self.assertLogs("ingot_mail", "INFO") as logs:
+        server = SmtpServer()
+        project = await create_project(self, server)
+        with self.assertLogs("ingot_mail", "DEBUG") as logs:
             await project.mail.mailer.send(MAIL)
-        [line] = logs.output
-        self.assertRegex(line, r"^INFO:.*:sent the mail <[^>]+@localhost>$")
+        message_id = server.taken[0].read_message()["Message-ID"]
+        self.assertEqual(
+            [(record.levelname, record.getMessage()) for record in logs.records],
+            [("INFO", f"sent the mail {message_id}")],
+        )
 
-    async def test_some_addresses_refused_are_a_warning(self) -> None:
-        self.server.replies["RCPT bo@b.c"] = "550 no such user"
-        project = await self.create_project()
-        with self.assertLogs("ingot_mail", "WARNING") as logs:
+    async def test_some_addresses_refused_are_a_warning_telling_none(self) -> None:
+        server = SmtpServer(replies={"RCPT bo@b.c": "550 no such user"})
+        project = await create_project(self, server)
+        with self.assertLogs("ingot_mail", "DEBUG") as logs:
             await project.mail.mailer.send(MAIL)
-        self.assertIn("1 of its addresses refused", logs.output[0])
-        self.assertNotIn("bo@b.c", logs.output[0])
-        self.assertEqual(len(self.server.messages), 1)
-
-
-class AiosmtplibMailerLoginTestCase(BaseSmtpTestCase):
-    configs = {"INGOT_MAIL_SMTP_USER": "ingot", "INGOT_MAIL_SMTP_PASSWORD": "p@ss"}
-
-    @t.override
-    async def asyncSetUp(self) -> None:
-        self.server = SmtpServer(is_auth=True)
-        await super().asyncSetUp()
-
-    async def test_it_logs_in_by_the_configs(self) -> None:
-        project = await self.create_project()
-        await project.mail.mailer.send(MAIL)
-        self.assertEqual(self.server.logins, ["\0ingot\0p@ss"])
-        self.assertEqual(len(self.server.messages), 1)
+        [session] = server.taken
+        self.assertEqual(session.recipients, ["al@b.c"])
+        message_id = session.read_message()["Message-ID"]
+        self.assertEqual(
+            [(record.levelname, record.getMessage()) for record in logs.records],
+            [("WARNING", f"sent the mail {message_id}, 1 of its addresses refused")],
+        )

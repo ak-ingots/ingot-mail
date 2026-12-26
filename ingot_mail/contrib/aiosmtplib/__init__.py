@@ -7,6 +7,7 @@ application declares it in the slot of its mail,
 
 __all__ = ("AiosmtplibMailer",)
 
+import asyncio
 import datetime
 import email.message
 import email.utils
@@ -35,10 +36,7 @@ class AiosmtplibMailer(BaseMailer):
         tls = self._get_tls()
         user = self._get_user()
         try:
-            refused, _ = await aiosmtplib.send(
-                message,
-                sender=sender,
-                recipients=list(mail.to),
+            client = aiosmtplib.SMTP(
                 hostname=self._get_host(),
                 port=self._get_port(),
                 username=user or None,
@@ -48,6 +46,15 @@ class AiosmtplibMailer(BaseMailer):
                 tls_context=self._get_tls_context(),
                 timeout=self._get_timeout(),
             )
+            async with client:
+                try:
+                    refused, _ = await client.send_message(
+                        message, sender=sender, recipients=list(mail.to)
+                    )
+                except asyncio.CancelledError:
+                    # the exit would wait for the reply to QUIT
+                    client.close()
+                    raise
         except aiosmtplib.SMTPRecipientsRefused as error:
             codes = [refusal.code for refusal in error.recipients]
             raise MailDeliveryError.for_reason(
@@ -59,8 +66,14 @@ class AiosmtplibMailer(BaseMailer):
                 is_transient=_are_transient([error.code]),
             ) from error
         except OSError as error:
-            # no connection, a connection lost, a timeout
-            raise MailDeliveryError.for_reason(str(error), is_transient=True) from error
+            # no connection, a connection lost, a timeout; a certificate not
+            # trusted, told by the cause when TLS is from the start
+            is_untrusted = isinstance(
+                error, ssl.SSLCertVerificationError
+            ) or isinstance(error.__cause__, ssl.SSLCertVerificationError)
+            raise MailDeliveryError.for_reason(
+                str(error), is_transient=not is_untrusted
+            ) from error
         except aiosmtplib.SMTPException as error:
             # what the server cannot do: STARTTLS, a login, an address of UTF-8
             raise MailDeliveryError.for_reason(
